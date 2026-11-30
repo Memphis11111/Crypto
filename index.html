@@ -342,7 +342,7 @@ let S={
   chg:{}
 };
 
-function save(){ try{ localStorage.setItem(KEY,JSON.stringify(S)); }catch(e){} }
+function save(){ try{ localStorage.setItem(KEY,JSON.stringify(S)); }catch(e){} if(typeof scheduleBotSync==='function') scheduleBotSync(); }
 function load(){
   try{ const r=localStorage.getItem(KEY); if(r){ S=Object.assign(S,JSON.parse(r)); return true; } }catch(e){}
   return false;
@@ -1560,8 +1560,20 @@ function advSignals(sym,h){
   return out;
 }
 
+const CORE=new Set(['BTC','ETH']);
+// частка кожної монети серед крипти (без стейблів)
+function cryptoShares(){
+  const H=holdings(), v={}; let tot=0;
+  for(const s in H){
+    const h=H[s]; if(h.qty<=1e-9||STABLE.has(s)) continue;
+    const px=S.prices[s]; if(px===undefined) continue;
+    v[s]=h.qty*px; tot+=v[s];
+  }
+  const sh={}; for(const s in v) sh[s]=tot>0?v[s]/tot*100:0;
+  return sh;
+}
 function advPlan(budget){
-  const H=holdings(), rows=[];
+  const H=holdings(), rows=[], shares=cryptoShares();
   for(const sym in FUND){
     if(!H[sym]||H[sym].qty<=1e-9) continue;
     const sc=advScore(sym); if(!sc||sc.total<70) continue;
@@ -1571,7 +1583,11 @@ function advPlan(budget){
       else if(t.rsi>=65){ w*=0.6; why.push('перегріта — менше'); }
     }
     const v=vs200Of(sym); if(v!==null&&v>50){ w*=0.7; why.push('далеко від середньої — менше'); }
-    rows.push({sym,w,score:sc.total,why});
+    // концентрація: BTC і ETH можуть займати більше, альти — менше
+    const share=shares[sym]||0, lim=CORE.has(sym)?40:15;
+    if(share>lim*1.5){ w*=0.4; why.push('уже '+Math.round(share)+'% твоєї крипти — менше'); }
+    else if(share>lim){ w*=0.7; why.push('уже '+Math.round(share)+'% твоєї крипти — менше'); }
+    rows.push({sym,w,score:sc.total,why,share});
   }
   rows.sort((a,b)=>b.w-a.w);
   const top=rows.slice(0,4);
@@ -1582,6 +1598,13 @@ function advPlan(budget){
   top.forEach(r=>{ r.amt=Math.max(10,Math.round(budget*r.w/W/5)*5); });
   const sum=top.reduce((s,r)=>s+r.amt,0);
   top[0].amt+=budget-sum;
+  top.forEach(r=>{
+    const hh=H[r.sym], px=S.prices[r.sym];
+    if(hh&&hh.qty>0&&hh.cost>0&&px){
+      r.avgOld=hh.cost/hh.qty;
+      r.avgNew=(hh.cost+r.amt)/(hh.qty+r.amt/px);
+    }
+  });
   return top;
 }
 
@@ -1716,6 +1739,8 @@ function coinCard(sym,h){
     ${open?`<div class="advd">
       ${sig.map(s=>`<div class="sig sig-${s.k}">${esc(s.t)}</div>`).join('')}
       <p class="vd">${VERDICTS[vk].d}</p>
+      ${(()=>{ const sh=cryptoShares()[sym]||0, lim=CORE.has(sym)?40:15;
+        return sh>lim?`<div class="sig sig-hot" style="margin-bottom:10px">Уже ${Math.round(sh)}% твоєї крипти — тому в місячному плані ця монета отримує менше, навіть якщо зараз дешева. Так портфель не перекошується в одну монету.</div>`:''; })()}
       ${barRow('Фундамент',sc.parts.fund)}
       ${barRow('Тренд',sc.parts.trend)}
       ${barRow('Токеноміка',sc.parts.tok)}
@@ -1779,7 +1804,8 @@ function vAdvisor(){
       ${plan.length?plan.map(r=>`<div class="arow" style="grid-template-columns:34px minmax(0,1fr) auto;padding:9px 0" onclick="openAdv('${r.sym}')">
         ${icoHtml(r.sym)}
         <div class="a-main"><div class="a-l1"><span class="a-sym">${r.sym}</span>${r.isNew?'<span class="vb vb-buy">нова</span>':''}<span class="faint num" style="font-size:12px">бал ${r.score}</span></div>
-          <div class="a-l2">${r.why.length?esc(r.why.join(', ')):'стабільна докупка'}</div></div>
+          <div class="a-l2">${r.why.length?esc(r.why.join(', ')):'стабільна докупка'}</div>
+          ${r.avgOld?`<div class="a-l2" style="margin-top:2px">середня ${usd(r.avgOld,r.avgOld<1?4:2)} → <span class="${r.avgNew<r.avgOld?'pos':'dim'}">${usd(r.avgNew,r.avgNew<1?4:2)}</span></div>`:''}</div>
         <div class="a-right"><span class="a-pnl num">$${r.amt}</span></div>
       </div>`).join(''):'<p class="faint" style="margin:0">Немає монет з вердиктом «Докупити» — онови ціни.</p>'}
       <label style="display:flex;gap:8px;align-items:center;font-size:13.5px;color:var(--text-2);margin-top:12px">
@@ -1787,6 +1813,8 @@ function vAdvisor(){
         пропонувати нові монети в плані
       </label>
       <p class="faint" style="font-size:12.5px;margin:8px 0 0">Беруться до чотирьох найсильніших монет. Перепродані отримують більшу частку, перегріті — меншу.
+        Якщо монета вже займає велику частину твоєї крипти — для BTC і ETH понад 40%, для решти понад 15% — вона теж отримує менше.
+        Рядок «середня» показує, як покупка змінить твою середню ціну.
         ${S.candInPlan===false?'':(plan.some(r=>r.isNew)?'Нова монета потрапляє в план, лише якщо вона помітно сильніша за твої.':'Цього місяця жодна нова монета не сильніша помітно за твої — тому план лише з того, що вже маєш.')}</p>
     </div>
   </div>
@@ -1952,21 +1980,117 @@ function copyTgConfig(){
   }else toast('Виділи текст у полі нижче й скопіюй вручну');
 }
 function tgPanel(){
-  const cfg=telegramConfig();
+  const c=syncGet(), cfg=telegramConfig();
+  const when=c.lastSync?new Date(c.lastSync).toLocaleString('uk-UA',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+  const status = !c.on ? '<span class="faint">автооновлення вимкнено</span>'
+    : c.err ? `<span class="neg">помилка: ${esc(c.err)}</span>`
+    : when ? `<span class="pos">✓ бот оновлено ${when}</span>` : '<span class="faint">чекаю цін…</span>';
+  const inp='width:100%;background:var(--ink-base);border:1px solid var(--rule);color:var(--text);border-radius:6px;padding:7px 9px;font-family:var(--mono);font-size:13px';
   return `<div class="panel">
-    <div class="panel-hd"><h2>Сповіщення в Telegram</h2>
-      <span class="note">${S.tgExported?'останнє оновлення '+S.tgExported:'ще не налаштовано'}</span></div>
+    <div class="panel-hd"><h2>Сповіщення в Telegram</h2></div>
     <div class="panel-bd">
-      <p style="font-size:13.5px;margin:0 0 10px">Бот стежитиме за ${cfg.coins.length} монетами: ціль 2×, твої цілі
-        і перепроданість сильних монет. Оновлюй ці налаштування, коли змінюєш портфель або ставиш нові цілі.</p>
-      <button class="btn gold" onclick="copyTgConfig()">Скопіювати налаштування для бота</button>
-      <textarea id="tgCfg" readonly style="display:none;width:100%;margin-top:10px;height:90px;background:var(--ink-base);
-        color:var(--text-2);border:1px solid var(--rule);border-radius:6px;padding:8px;font-family:var(--mono);font-size:11px"></textarea>
-      <p class="faint" style="font-size:12.5px;margin:10px 0 0">Налаштування містять твої монети й середні ціни, тому їх
-        вставляють у секрет репозиторію, а не у файл — так їх ніхто не побачить.</p>
+      <p style="font-size:13.5px;margin:0 0 10px">Бот стежить за ${cfg.coins.length} монетами: ціль 2×, твої цілі і перепроданість сильних монет.</p>
+      <div style="font-size:13.5px;margin-bottom:12px">${status}</div>
+      ${c.on?`
+        <div class="bar" style="margin:0">
+          <button class="btn gold" onclick="pushBot(true)">Оновити бота зараз</button>
+          <button class="btn quiet danger" onclick="syncOff()">Вимкнути</button>
+        </div>
+        <p class="faint" style="font-size:12.5px;margin:10px 0 0">Трекер сам відправляє налаштування боту за кілька секунд після кожної зміни — покупки, продажу, нової цілі.</p>
+      `:`
+        <div class="f" style="margin-bottom:9px"><label>Репозиторій</label>
+          <input id="syRepo" value="${esc(c.repo||'Memphis11111/Crypto')}" style="${inp}"></div>
+        <div class="f" style="margin-bottom:9px"><label>Ключ доступу GitHub</label>
+          <input id="syTok" type="password" placeholder="github_pat_…" style="${inp}"></div>
+        <div class="f" style="margin-bottom:9px"><label>Ключ шифрування — встав його в секрет ALERTS_PASSWORD</label>
+          <div style="display:flex;gap:7px"><input id="syKey" readonly value="${esc(c.pass||'')}" placeholder="натисни «Створити»" style="${inp}">
+          <button class="btn" onclick="copyKey()">${c.pass?'Скопіювати':'Створити'}</button></div></div>
+        <button class="btn gold" onclick="syncSetup()" style="width:100%">Увімкнути автооновлення</button>
+      `}
+      ${c.pass&&c.on?`<details style="margin-top:12px"><summary class="faint" style="font-size:12.5px;cursor:pointer">Ключ шифрування</summary>
+        <div style="display:flex;gap:7px;margin-top:7px"><input readonly value="${esc(c.pass)}" style="${inp}">
+        <button class="btn" onclick="copyKey()">Скопіювати</button></div></details>`:''}
+      <details style="margin-top:12px"><summary class="faint" style="font-size:12.5px;cursor:pointer">Вручну — запасний варіант</summary>
+        <button class="btn" style="margin-top:8px" onclick="copyTgConfig()">Скопіювати налаштування для ALERTS_CONFIG</button>
+        <textarea id="tgCfg" readonly style="display:none;width:100%;margin-top:10px;height:90px;background:var(--ink-base);
+          color:var(--text-2);border:1px solid var(--rule);border-radius:6px;padding:8px;font-family:var(--mono);font-size:11px"></textarea>
+      </details>
+      <p class="faint" style="font-size:12.5px;margin:12px 0 0">Ключ доступу зберігається лише в цьому браузері й не потрапляє в бекап. У репозиторій іде тільки зашифрований файл — без ключа шифрування його не прочитати.</p>
     </div>
   </div>`;
 }
+
+/* ---- автооновлення бота через GitHub ---- */
+const SYNC_KEY='portfolio_sync';   // окремо від даних, щоб ключ не потрапляв у бекап
+function syncGet(){ try{ return JSON.parse(localStorage.getItem(SYNC_KEY)||'{}'); }catch(e){ return {}; } }
+function syncPut(o){ try{ localStorage.setItem(SYNC_KEY,JSON.stringify(o)); }catch(e){} }
+function b64u8(u){ let s=''; u.forEach(x=>s+=String.fromCharCode(x)); return btoa(s); }
+async function sha256hex(t){
+  const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t));
+  return [...new Uint8Array(d)].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+async function encryptCfg(obj,pass){
+  const enc=new TextEncoder();
+  const salt=crypto.getRandomValues(new Uint8Array(16)), iv=crypto.getRandomValues(new Uint8Array(12));
+  const base=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveKey']);
+  const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:100000,hash:'SHA-256'},
+    base,{name:'AES-GCM',length:256},false,['encrypt']);
+  const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},key,enc.encode(JSON.stringify(obj))));
+  return JSON.stringify({v:1,iter:100000,salt:b64u8(salt),iv:b64u8(iv),ct:b64u8(ct)});
+}
+function pricesReady(){ return S.pxAt && Date.now()-S.pxAt<36*3600e3 && Object.keys(S.prices||{}).length>5; }
+var syncBusy=false, syncTimer=null;   // var — бо save() може викликатись раніше, ніж цей рядок
+// один таймер на хвилю змін: спрацьовує через 8 с після першої зміни і бере найсвіжіші дані
+function scheduleBotSync(){
+  if(syncTimer) return;
+  syncTimer=setTimeout(()=>{ syncTimer=null; pushBot(false); },8000);
+}
+async function pushBot(force){
+  const c=syncGet(); if(!c.on||!c.token||!c.repo||!c.pass) return;
+  if(!pricesReady()){ if(force) toast('Спершу онови ціни'); return; }
+  if(syncBusy){ scheduleBotSync(); return; } syncBusy=true;
+  try{
+    const cfg=telegramConfig();
+    const h=await sha256hex(JSON.stringify(cfg.coins));
+    if(!force && h===c.lastHash){ syncBusy=false; return; }
+    const api='https://api.github.com/repos/'+c.repo+'/contents/alerts/config.enc';
+    const hdr={Authorization:'Bearer '+c.token,Accept:'application/vnd.github+json'};
+    let sha;
+    const g=await fetch(api,{headers:hdr,cache:'no-store'});
+    if(g.status===200) sha=(await g.json()).sha;
+    else if(g.status===401) throw new Error('ключ доступу недійсний або прострочений');
+    else if(g.status!==404) throw new Error('GitHub відповів '+g.status);
+    const body={message:'Оновлення налаштувань бота',content:btoa(await encryptCfg(cfg,c.pass))};
+    if(sha) body.sha=sha;
+    const r=await fetch(api,{method:'PUT',headers:hdr,body:JSON.stringify(body)});
+    if(r.status===404) throw new Error('немає доступу до репозиторію — перевір назву і вибраний репозиторій у ключі');
+    if(r.status===403) throw new Error('ключу бракує дозволу Contents: Read and write');
+    if(r.status===401) throw new Error('ключ доступу недійсний або прострочений');
+    if(!r.ok) throw new Error('GitHub відповів '+r.status);
+    const c2=syncGet(); c2.lastHash=h; c2.lastSync=Date.now(); c2.err=''; syncPut(c2);
+    if(force) toast('Бот отримав свіжі налаштування');
+  }catch(e){
+    const c2=syncGet(); c2.err=String(e.message||e); syncPut(c2);
+    if(force) toast('Не вдалося: '+c2.err);
+  }
+  syncBusy=false;
+  if(S.tab==='advisor' && !(document.activeElement&&document.activeElement.tagName==='INPUT')) render();
+}
+function newKey(){ return b64u8(crypto.getRandomValues(new Uint8Array(24))).replace(/[+/=]/g,''); }
+function copyKey(){
+  const c=syncGet(); if(!c.pass){ c.pass=newKey(); syncPut(c); render(); }
+  const k=syncGet().pass;
+  if(navigator.clipboard) navigator.clipboard.writeText(k).then(()=>toast('Ключ скопійовано — встав у секрет ALERTS_PASSWORD'),()=>toast('Виділи ключ у полі й скопіюй вручну'));
+  else toast('Виділи ключ у полі й скопіюй вручну');
+}
+function syncSetup(){
+  const c=syncGet();
+  c.repo=val('syRepo').trim(); const t=val('syTok').trim(); if(t) c.token=t;
+  if(!c.repo||!c.token){ toast('Вкажи репозиторій і ключ доступу'); return; }
+  if(!c.pass){ toast('Спершу створи ключ шифрування і встав його в секрет'); return; }
+  c.on=true; c.lastHash=''; c.err=''; syncPut(c); render(); pushBot(true);
+}
+function syncOff(){ const c=syncGet(); c.on=false; delete c.token; syncPut(c); render(); toast('Автооновлення вимкнено'); }
 
 render();
 fetchPrices().then(()=>fetchTech());
