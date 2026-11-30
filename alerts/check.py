@@ -1,8 +1,8 @@
 """Перевіряє ціни і пише в Telegram.
 
-Налаштування беруться з секретів репозиторію:
-  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ALERTS_CONFIG (JSON із трекера),
-  COINGECKO_API_KEY (необов'язково).
+Секрети репозиторію: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+ALERTS_PASSWORD (ключ для зашифрованого alerts/config.enc, який трекер оновлює сам),
+COINGECKO_API_KEY (необов'язково). Запасний варіант — ALERTS_CONFIG із JSON вручну.
 Репозиторій публічний, тому лог навмисно не містить ні монет, ні сум.
 """
 import json, os, sys, time, urllib.request, urllib.parse
@@ -48,6 +48,24 @@ def send(text):
     urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % TOKEN, data=data, timeout=30)
 
 
+def load_config():
+    """Спершу зашифрований файл від трекера, інакше — секрет ALERTS_CONFIG."""
+    path = os.environ.get("CONFIG_FILE", "alerts/config.enc")
+    pw = os.environ.get("ALERTS_PASSWORD", "")
+    if pw and os.path.exists(path):
+        import base64, hashlib
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        d = json.load(open(path))
+        key = hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(d["salt"]),
+                                  int(d.get("iter", 100000)), 32)
+        plain = AESGCM(key).decrypt(base64.b64decode(d["iv"]), base64.b64decode(d["ct"]), None)
+        return json.loads(plain), "auto"
+    raw = os.environ.get("ALERTS_CONFIG", "")
+    if raw:
+        return json.loads(raw), "manual"
+    return None, None
+
+
 def rsi(cl, n=14):
     if len(cl) < n + 1:
         return None
@@ -75,13 +93,17 @@ def qty(x):
 def main():
     if not DRY and (not TOKEN or not CHAT):
         sys.exit("Не задано TELEGRAM_BOT_TOKEN або TELEGRAM_CHAT_ID")
-    raw = os.environ.get("ALERTS_CONFIG", "")
-    if not raw:
+    try:
+        cfg, source = load_config()
+    except Exception:
         if TEST:
-            send("✅ Бот підключено. Тепер додай секрет ALERTS_CONFIG із трекера — і я почну стежити за цінами.")
+            send("⚠️ Не вдалося розшифрувати налаштування. Перевір, що секрет ALERTS_PASSWORD збігається з ключем у трекері.")
+        sys.exit("Не вдалося прочитати налаштування")
+    if not cfg:
+        if TEST:
+            send("✅ Бот підключено. Тепер увімкни автооновлення в трекері — і я почну стежити за цінами.")
             return
-        sys.exit("Не задано ALERTS_CONFIG — скопіюй налаштування з трекера")
-    cfg = json.loads(raw)
+        sys.exit("Немає налаштувань — увімкни автооновлення в трекері")
     coins = cfg.get("coins", [])
     try:
         state = json.load(open(STATE_FILE))
@@ -145,7 +167,9 @@ def main():
             state.pop(key, None)
 
     if TEST:
-        alerts.insert(0, "✅ Бот працює. Стежу за %d монетами, перевірка кожні 4 години." % len(coins))
+        how = "оновлюються автоматично" if source == "auto" else "внесені вручну"
+        alerts.insert(0, "✅ Бот працює. Стежу за %d монетами, перевірка кожні 4 години.\nНалаштування від %s, %s."
+                      % (len(coins), cfg.get("updated", "—"), how))
     if alerts:
         send("\n\n".join(alerts))
     json.dump(state, open(STATE_FILE, "w"))
