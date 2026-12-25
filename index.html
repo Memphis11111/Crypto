@@ -211,6 +211,10 @@ tfoot td{border-top:1px solid var(--rule);border-bottom:none;font-weight:600;pad
   width:100%;background:var(--ink-base);border:1px solid var(--rule);
   color:var(--text);border-radius:6px;padding:7px 9px;font-family:var(--mono);font-size:13.5px;
 }
+.f{min-width:0}
+.f input,.f select{min-width:0;max-width:100%;box-sizing:border-box}
+.f input[type=date]{-webkit-appearance:none;appearance:none;text-align:left;letter-spacing:-.03em}
+.f input[type=date]::-webkit-date-and-time-value{text-align:left;margin:0}
 .f input:focus,.f select:focus{outline:none;border-color:var(--gold)}
 .f input::placeholder{color:var(--text-3)}
 input[type=date]{color-scheme:dark}
@@ -225,12 +229,15 @@ input[type=date]{color-scheme:dark}
 .pool-bd{padding:14px 15px;display:grid;grid-template-columns:1fr 1fr;gap:18px}
 @media(max-width:780px){.pool-bd{grid-template-columns:1fr}}
 .leg h4{margin:0 0 9px;font-size:13px;font-weight:600;color:var(--text-2)}
-.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 10px;align-items:center}
 .kv label{font-size:12.5px;color:var(--text-3)}
 .kv input{
   background:var(--ink-base);border:1px solid var(--rule);color:var(--text);
   border-radius:5px;padding:5px 8px;font-family:var(--mono);font-size:13px;width:100%;
 }
+.kv input{min-width:0;max-width:100%;box-sizing:border-box}
+.kv input[type=date]{-webkit-appearance:none;appearance:none;min-height:31px;text-align:left}
+.kv input[type=date]::-webkit-date-and-time-value{text-align:left}
 .kv input:focus{outline:none;border-color:var(--gold)}
 .pool-out{grid-column:1/-1;border-top:1px solid var(--rule-soft);padding-top:13px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:11px}
@@ -344,8 +351,76 @@ let S={
 
 function save(){ try{ localStorage.setItem(KEY,JSON.stringify(S)); }catch(e){} if(typeof scheduleBotSync==='function') scheduleBotSync(); }
 function load(){
-  try{ const r=localStorage.getItem(KEY); if(r){ S=Object.assign(S,JSON.parse(r)); return true; } }catch(e){}
+  try{ const r=localStorage.getItem(KEY); if(r){ S=Object.assign(S,JSON.parse(r)); migrate(); return true; } }catch(e){}
   return false;
+}
+
+// Разово повертає реварди в UNI, які загубились, коли поля ревардів об'єднали в одне
+function migrate(){ const a=migrateUni(), b=migratePlaces(), c=migrateSnap(); return a||b||c; }
+
+// Розкладка по місцях = вписане вручну + усі угоди після цього.
+// t.pl=1 — угоду вже враховано у вписаних цифрах.
+function poolPlace(sym){
+  const o={};
+  for(const p of S.pools||[]){ const d=poolDelta(p); if(!d) continue;
+    const q=(d.sym===sym?d.dT:0)+(sym==='USDC'?d.dU:0); if(q) o[d.loc]=(o[d.loc]||0)+q; }
+  return o;
+}
+function placeOf(sym){
+  const r=Object.assign({},(S.placement||{})[sym]);
+  for(const L in r) r[L]=n(r[L]);
+  for(const t of S.tx){
+    if(t.pl || (t.sym||'').toUpperCase()!==sym) continue;
+    const L=t.loc||'Гаманець';
+    r[L]=(r[L]||0)+(t.type==='sell'?-1:1)*n(t.qty);
+  }
+  const pd=poolPlace(sym); for(const L in pd) r[L]=(r[L]||0)+pd[L];
+  // списали більше, ніж лежало в цьому місці — решту беремо з іншого
+  for(const L in r) while(r[L]<-1e-9){
+    const from=Object.keys(r).filter(x=>r[x]>1e-9).sort((a,b)=>r[b]-r[a])[0];
+    if(!from) break;
+    const m=Math.min(r[from],-r[L]); r[from]-=m; r[L]+=m;
+  }
+  for(const L in r){ r[L]=+r[L].toFixed(8); if(r[L]<=0) delete r[L]; }
+  return r;
+}
+function allPlaces(){
+  const o={};
+  for(const s of new Set([...Object.keys(S.placement||{}),...S.tx.map(t=>(t.sym||'').toUpperCase())])){
+    if(!s) continue; const r=placeOf(s); if(Object.keys(r).length) o[s]=r;
+  }
+  return o;
+}
+// Разово: відділяє угоди, які вже були у вписаній розкладці, від пізніших
+function migratePlaces(){
+  if(S.plVer) return false;
+  S.placement=S.placement||{};
+  const H=holdings(true), old=t=>/^(adj_|t\d{3}$)/.test(t.id);
+  for(const s in H){
+    const txs=S.tx.filter(t=>(t.sym||'').toUpperCase()===s), pl=S.placement[s];
+    const placed=Object.values(pl||{}).reduce((a,v)=>a+n(v),0), diff=H[s].qty-placed;
+    const fresh=txs.filter(t=>!old(t)), sum=fresh.reduce((a,t)=>a+(t.type==='sell'?-1:1)*n(t.qty),0);
+    const later=pl && fresh.length && Math.abs(diff)>H[s].qty*0.001 && Math.abs(sum-diff)<=Math.abs(diff)*0.005;
+    txs.forEach(t=>{ if(!later||old(t)) t.pl=1; });
+    if(!later) continue;
+    // платив звідси більше, ніж тут лежало → поповнення вже переказали сюди
+    const net={}; for(const L in pl) net[L]=n(pl[L]);
+    fresh.forEach(t=>net[t.loc]=(net[t.loc]||0)+(t.type==='sell'?-1:1)*n(t.qty));
+    for(const L in net) if(net[L]<-1e-9) for(const W in net) if(W!==L && net[W]>0){
+      pl[L]=n(pl[L])+net[W]; pl[W]=n(pl[W])-net[W]; net[L]+=net[W]; net[W]=0;
+    }
+  }
+  S.plVer=1; return true;
+}
+function migrateUni(){
+  if(S.migUni) return false;
+  let hit=false;
+  for(const p of S.pools||[]){
+    if(!p.closed) continue;
+    if(p.sym==='HYPE' && +p.inPx===46.5 && +p.rUsdcQty===17.16){ p.rUsdcQty=32.79; hit=true; }
+    if(p.sym==='ETH'  && +p.inPx===4190 && +p.rUsdcQty===40.18){ p.rUsdcQty=43.03; hit=true; }
+  }
+  S.migUni=1; return hit;
 }
 
 /* ============================================================
@@ -389,7 +464,35 @@ function txTime(t){
   if(t.ts!==undefined && t.ts!==null && !isNaN(t.ts)) return +t.ts;
   const d=Date.parse(t.date||''); return isNaN(d)?0:d;
 }
-function holdings(){
+// На скільки вміст пулу (разом із ревардами) відрізняється від того, що вже враховано в угодах.
+// Після «Перенести в спот» різниця стає звичайними угодами й тут зникає.
+function poolDelta(p){
+  const sym=(p.sym||'').toUpperCase(), blank=v=>v===''||v===null||v===undefined;
+  if(!sym || p.pushed || (blank(p.outUsdc)&&blank(p.outTok))) return null;
+  const bU=blank(p.snapU)?n(p.inUsdc):n(p.snapU), bT=blank(p.snapT)?n(p.inTok):n(p.snapT);
+  return {sym,loc:p.loc||'DeFi',dU:n(p.outUsdc)+n(p.rUsdcQty)-bU,dT:n(p.outTok)+n(p.rTokQty)-bT};
+}
+function applyPools(H){
+  const get=s=>H[s]=H[s]||{sym:s,qty:0,cost:0,realized:0,byLoc:{}};
+  const add=(s,q,cost,L)=>{ const h=get(s); h.qty+=q; h.cost+=cost; h.byLoc[L]=(h.byLoc[L]||0)+q; };
+  const out=(s,q,px,L)=>{ const h=get(s), avg=h.qty>0?h.cost/h.qty:0, m=Math.min(q,Math.max(h.qty,0));
+    if(px!==null) h.realized+=m*(px-avg);
+    h.cost-=m*avg; h.qty-=q; h.byLoc[L]=(h.byLoc[L]||0)-q; };
+  for(const p of S.pools||[]){
+    const d=poolDelta(p); if(!d) continue;
+    if(d.dU<0&&d.dT>0){ out('USDC',-d.dU,1,d.loc); add(d.sym,d.dT,-d.dU,d.loc); }
+    else if(d.dU>0&&d.dT<0){ out(d.sym,-d.dT,d.dU/-d.dT,d.loc); add('USDC',d.dU,d.dU,d.loc); }
+    else for(const [a,q] of [['USDC',d.dU],[d.sym,d.dT]]){ if(q>0) add(a,q,0,d.loc); else if(q<0) out(a,-q,null,d.loc); }
+  }
+}
+// Разово: ETH-пул від 16.02 звірявся 22.09 — запам'ятовуємо, що саме тоді врахували в балансах
+function migrateSnap(){
+  if(S.snapVer) return false;
+  for(const p of S.pools||[])
+    if(!p.pushed && p.sym==='ETH' && +p.inPx===1967 && p.inDate==='2026-02-16'){ p.snapU=870.6233; p.snapT=0.3241; }
+  S.snapVer=1; return true;
+}
+function holdings(raw){
   const H={};
   const rows=S.tx.map((t,i)=>({t,i}))
     .sort((a,b)=>(txTime(a.t)-txTime(b.t)) || (a.i-b.i))
@@ -411,6 +514,7 @@ function holdings(){
     }
     if(h.qty>0 && h.qty<1e-9){ h.qty=0; h.cost=0; }   // пил від округлень
   }
+  if(!raw) applyPools(H);
   for(const s in H){ H[s].negative = H[s].qty < -1e-9; }
   return H;
 }
@@ -437,20 +541,18 @@ function poolCalc(p){
   o.dir = n(p.outTok)<n(p.inTok) ? 'sell' : 'buy';
   o.qtyMoved = dT;
 
-  if(p.closed && eIn>0){
-    o.profit = o.sumOut+o.rewards-eIn;
-    const d=(new Date(p.outDate)-new Date(p.inDate))/864e5;
+  o.profit = eIn>0 ? o.sumOut+o.rewards-eIn : null;
+  if(eIn>0){
+    o.roi = o.profit/eIn;
+    const d=(new Date(p.closed?p.outDate:today())-new Date(p.inDate))/864e5;
     o.days = d>0?d:0;
     o.apr = o.days>0 ? (o.rewards/eIn)/(o.days/365) : null;
-    o.roi = o.profit/eIn;
-    if(live!==undefined){
-      o.holdTok = n(p.inTok)*live - n(p.inTok)*n(p.inPx);
-      const tokFromSum = n(p.inPx)>0 ? eIn/n(p.inPx) : 0;
-      o.holdSum = tokFromSum*live - eIn;
-      o.vsHoldTok=o.profit-o.holdTok; o.vsHoldSum=o.profit-o.holdSum;
+    // холд = ті самі USDC і токени, що зайшли в пул, без пулу.
+    // Закритий пул — за ціною на день виходу, відкритий — за поточною.
+    if(n(px)>0 && n(p.inPx)>0){
+      o.hold = n(p.inTok)*(n(px)-n(p.inPx));
+      o.vsHold = o.profit-o.hold;
     }
-  }else{
-    o.profit = eIn>0 ? o.sumOut+o.rewards-eIn : null;
   }
   return o;
 }
@@ -608,7 +710,7 @@ function renderHero(){
 function icoHtml(sym){
   const u=(S.icons||{})[sym];
   return u ? `<img class="ico" src="${esc(u)}" alt="" loading="lazy"
-               onerror="this.outerHTML='<div class=\'ico-f\'>${esc(sym.slice(0,3))}</div>'">`
+               onerror="this.outerHTML='<div class=&quot;ico-f&quot;>${esc(sym.slice(0,3))}</div>'">`
            : `<div class="ico-f">${esc(sym.slice(0,3))}</div>`;
 }
 function assetRow(h){
@@ -652,10 +754,11 @@ function vOverview(){
 
   // Розподіл по місцях — з розкладки, яку заповнено на сторінках активів
   const locVal={}; let placedTotal=0;
-  for(const s in (S.placement||{})){
+  const PL=allPlaces();
+  for(const s in PL){
     const px=S.prices[s]; if(px===undefined) continue;
-    for(const L in S.placement[s]){
-      const q=n(S.placement[s][L]); if(q<=0) continue;
+    for(const L in PL[s]){
+      const q=n(PL[s][L]); if(q<=0) continue;
       locVal[L]=(locVal[L]||0)+q*px; placedTotal+=q*px;
     }
   }
@@ -791,7 +894,7 @@ function vAsset(){
   const rewQty=txs.filter(t=>t.type==='reward').reduce((s,t)=>s+n(t.qty),0);
   const rewVal=px!==undefined?rewQty*px:null;
 
-  const pl=(S.placement||{})[sym]||{};
+  const pl=placeOf(sym);
   const placed=Object.values(pl).reduce((s,v)=>s+n(v),0);
 
   return `
@@ -815,9 +918,10 @@ function vAsset(){
         <div class="f"><label>Тип</label><select id="aType">
           <option value="buy">Купівля</option><option value="sell">Продаж</option>
           <option value="reward">Реварди / дроп</option></select></div>
-        <div class="f"><label>Кількість</label><input id="aQty" type="number" step="any"></div>
-        <div class="f"><label>Ціна за шт.</label><input id="aPx" type="number" step="any"
+        <div class="f"><label>Кількість</label><input id="aQty" type="number" step="any" oninput="calcVal('a')"></div>
+        <div class="f"><label>Ціна за шт.</label><input id="aPx" type="number" step="any" oninput="calcVal('a')"
           value="${px!==undefined?px:''}" placeholder="0 = безкоштовно"></div>
+        <div class="f"><label>Вартість</label><input id="aVal" readonly tabindex="-1" placeholder="порахується" style="opacity:.75"></div>
         <div class="f"><label>Місце</label><select id="aLoc">${S.locations.map(l=>`<option>${esc(l)}</option>`).join('')}</select></div>
         <div class="f"><label>Дата</label><input id="aDate" type="date" value="${today()}"></div>
         <div class="f"><label>Оплачено з</label><select id="aPay">
@@ -868,6 +972,11 @@ function vAsset(){
   </div>`;
 }
 
+function txValue(t){
+  const v=n(t.qty)*n(t.price) || n(t.rewardValue);
+  return v?usd(v):'—';
+}
+function calcVal(x){ const v=n(val(x+'Qty'))*n(val(x+'Px')), e=document.getElementById(x+'Val'); if(e) e.value=v?usd(v):''; }
 function txEditRow(t,sym){
   const tl={buy:'Купівля',sell:'Продаж',reward:'Реварди'}[t.type]||t.type;
   return `<div style="padding:12px 16px;border-bottom:1px solid var(--rule-soft)">
@@ -878,10 +987,11 @@ function txEditRow(t,sym){
       <div class="grow" style="flex:1"></div>
       <button class="btn sm quiet danger" onclick="delTx('${t.id}')">Видалити</button>
     </div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px">
       <div class="f"><label>Дата</label><input type="date" value="${t.date||''}" onchange="editTx('${t.id}','date',this.value)"></div>
       <div class="f"><label>Кількість</label><input type="number" step="any" value="${t.qty}" onchange="editTx('${t.id}','qty',this.value)"></div>
       <div class="f"><label>Ціна</label><input type="number" step="any" value="${t.price}" onchange="editTx('${t.id}','price',this.value)"></div>
+      <div class="f"><label>${({buy:'Вартість купівлі',sell:'Вартість продажу'})[t.type]||'Вартість тоді'}</label><input value="${txValue(t)}" readonly tabindex="-1" style="opacity:.75"></div>
       <div class="f"><label>Місце</label><select onchange="editTx('${t.id}','loc',this.value)">
         ${S.locations.map(l=>`<option ${t.loc===l?'selected':''}>${esc(l)}</option>`).join('')}</select></div>
     </div>
@@ -893,6 +1003,15 @@ function vTx(){
   const rows=[...S.tx].sort((a,b)=>(b.date||'').localeCompare(a.date||''));
   return `
   <div class="panel">
+    <div class="panel-hd"><h2>Вставити угоди від Claude</h2></div>
+    <div class="panel-bd">
+      <p class="faint" style="font-size:13px;margin:0 0 10px">Скинь Claude скрін покупок, скопіюй його відповідь і встав сюди.</p>
+      <textarea id="clText" oninput="clPreview()" placeholder="2026-12-18 | купівля | BTC | 0.00222 | 44868 | USDT | Binance"
+        style="width:100%;box-sizing:border-box;height:92px;background:var(--ink-base);color:var(--text);border:1px solid var(--rule);border-radius:6px;padding:9px;font-family:var(--mono);font-size:16px"></textarea>
+      <div id="clOut"></div>
+    </div>
+  </div>
+  <div class="panel">
     <div class="panel-hd"><h2>Нова транзакція</h2></div>
     <div class="panel-bd">
       <div class="form">
@@ -900,8 +1019,9 @@ function vTx(){
           <option value="buy">Купівля</option><option value="sell">Продаж</option>
           <option value="reward">Реварди / дроп</option></select></div>
         <div class="f"><label>Актив</label><input id="tSym" placeholder="HYPE" style="text-transform:uppercase"></div>
-        <div class="f"><label>Кількість</label><input id="tQty" type="number" step="any"></div>
-        <div class="f"><label>Ціна за шт.</label><input id="tPx" type="number" step="any" placeholder="0 = безкоштовно"></div>
+        <div class="f"><label>Кількість</label><input id="tQty" type="number" step="any" oninput="calcVal('t')"></div>
+        <div class="f"><label>Ціна за шт.</label><input id="tPx" type="number" step="any" oninput="calcVal('t')" placeholder="0 = безкоштовно"></div>
+        <div class="f"><label>Вартість</label><input id="tVal" readonly tabindex="-1" placeholder="порахується" style="opacity:.75"></div>
         <div class="f"><label>Місце</label><select id="tLoc">${S.locations.map(l=>`<option>${esc(l)}</option>`).join('')}</select></div>
         <div class="f"><label>Дата</label><input id="tDate" type="date" value="${today()}"></div>
         <div class="f"><label>Нотатка</label><input id="tNote" placeholder="необов'язково" style="font-family:var(--sans)"></div>
@@ -926,7 +1046,7 @@ function vTx(){
           <td class="sym">${t.sym}</td>
           <td class="num ${t.type==='sell'?'neg':'pos'}">${t.type==='sell'?'−':'+'}${qf(n(t.qty))}</td>
           <td class="num dim">${usd(n(t.price),n(t.price)<1?4:2)}</td>
-          <td class="num">${usd(n(t.qty)*n(t.price))}</td>
+          <td class="num">${txValue(t)}</td>
           <td class="faint">${esc(t.loc||'—')}${t.ext?' <span class="chip">фіат</span>':''}</td>
           <td><button class="btn sm quiet danger" onclick="delTx('${t.id}')">×</button></td>
         </tr>`).join('') || '<tr><td colspan="8" class="faint">Порожньо</td></tr>'}</tbody>
@@ -942,8 +1062,33 @@ function vDefi(){
     <div class="grow"></div>
     <span class="note faint">Закритий пул можна перенести в спот-транзакції однією кнопкою</span>
   </div>
+  ${poolSummary()}
   ${S.pools.map((p,i)=>poolCard(p,i)).join('') ||
     `<div class="panel"><div class="empty"><b>Пулів ще немає</b>Додай перший — порахує профіт, APR і порівняє з простим холдом.</div></div>`}`;
+}
+
+function poolSummary(){
+  const by={}, all={sym:'Разом',cnt:0,rew:0,res:0,hold:0};
+  for(const p of S.pools){
+    const c=poolCalc(p); if(c.vsHold===undefined) continue;
+    const s=(p.sym||'').toUpperCase();
+    const r=by[s]=by[s]||{sym:s,cnt:0,rew:0,res:0,hold:0};
+    for(const o of [r,all]){ o.cnt++; o.rew+=c.rewards; o.res+=c.profit; o.hold+=c.hold; }
+  }
+  if(!all.cnt) return '';
+  const rows=Object.values(by).sort((a,b)=>(b.res-b.hold)-(a.res-a.hold));
+  if(rows.length>1) rows.push(all);
+  return `
+  <div class="panel">
+    <div class="panel-hd"><h2>Пули проти холду</h2><span class="note">відкриті й закриті разом</span></div>
+    <div class="alist">${rows.map(r=>{ const d=r.res-r.hold; return `
+      <div class="arow" style="grid-template-columns:minmax(0,1fr) auto">
+        <div class="a-main"><div class="a-l1"><span class="a-sym">${esc(r.sym)}</span></div>
+          <div class="a-l2">пулів: ${r.cnt} · реварди ${usd(r.rew)}<br>результат ${sgn(r.res)} · холд ${sgn(r.hold)}</div></div>
+        <div class="a-right"><span class="a-pnl ${k(d)}">${sgn(d)}</span></div>
+      </div>`; }).join('')}
+    </div>
+  </div>`;
 }
 
 function poolCard(p,i){
@@ -999,7 +1144,13 @@ function poolOpen(p,c,i){
     <div class="stat"><div class="k">Разом позиція</div><div class="v num">${c.sumOut!==null?usd(c.sumOut+c.unclaimed):'—'}</div></div>
     <div class="stat"><div class="k">Поточний результат</div>
       ${c.profit!==null?`<div class="v num ${k(c.profit)}">${sgn(c.profit)}</div>`:'<div class="v num faint">—</div><div class="s">немає даних входу</div>'}</div>
+    <div class="stat"><div class="k">APR з ревардів</div><div class="v num">${c.apr!==null&&c.apr!==undefined?f(c.apr*100,1)+'%':'—'}</div>
+      ${c.days?`<div class="s">за ${Math.round(c.days)} дн</div>`:''}</div>
+    <div class="stat"><div class="k">Якби просто холдив</div><div class="v num ${c.hold!==undefined?k(c.hold):'faint'}">${c.hold!==undefined?sgn(c.hold):'—'}</div></div>
   </div>
+  ${c.vsHold!==undefined?`<div class="callout ${c.vsHold>=0?'win':'lose'}">
+    <b>${c.vsHold>=0?'Пул виграє у холду':'Пул програє холду'} ${usd(Math.abs(c.vsHold))}</b> —
+    порівняно з тими самими ${f(n(p.inUsdc),2)} USDC і ${qf(n(p.inTok))} ${sym} без пулу, за поточною ціною.</div>`:''}
   ${noEntry?`<div class="callout lose"><b>Не заповнені дані входу.</b>
     Впиши ціну, дату, USDC і токен на момент заходу — інакше немає з чим порівнювати.</div>`:''}
   <div class="callout" style="border-color:var(--gold-dim);background:rgba(201,162,39,.06)">
@@ -1007,13 +1158,12 @@ function poolOpen(p,c,i){
     Ціна і дата підставляться поточні.
     <div class="row"><button class="btn gold" onclick="closePool(${i})">Закрити пул</button></div>
   </div>
-  <div class="callout">Монети в пулі та незабрані реварди вже пораховані серед активів —
-  тут показано окремо, яка частина портфеля працює в DeFi.</div>`;
+  <div class="callout">Монети й реварди з пулу вже враховані в «Активах» і загальній сумі. Онови тут цифри — і там вони зміняться самі.</div>`;
 }
 
 function poolClosed(p,c,i){
   const sym=(p.sym||'').toUpperCase();
-  const win = c.vsHoldSum!==undefined ? c.vsHoldSum>=0 : null;
+  const win = c.vsHold!==undefined ? c.vsHold>=0 : null;
   return `
   <div class="stats">
     <div class="stat"><div class="k">Результат пулу</div>
@@ -1025,15 +1175,13 @@ function poolClosed(p,c,i){
       <div class="v num">${usd(c.eff,c.eff<1?4:2)}</div><div class="s">${qf(c.qtyMoved)} ${sym}</div></div>
     <div class="stat"><div class="k">APR з ревардів</div><div class="v num">${c.apr!==null&&c.apr!==undefined?f(c.apr*100,1)+'%':'—'}</div></div>
   </div>
-  ${c.vsHoldSum===undefined?`<div class="callout">Онови ціни, щоб порівняти з холдом.</div>`:`
+  ${c.vsHold===undefined?`<div class="callout">Впиши ціну входу й виходу, щоб порівняти з холдом.</div>`:`
   <div class="callout ${win?'win':'lose'}">
     <b>${win?'Пул обіграв холд':'Холд був би вигіднішим'}</b> —
-    якби просто тримав ті самі ${qf(n(p.inTok))} ${sym}, мав би ${sgn(c.holdTok)};
-    якби всю суму ${usd(c.sumIn)} тримав у ${sym} — ${sgn(c.holdSum)}.
-    Пул дав ${sgn(c.profit)}, тобто ${c.vsHoldSum>=0?'краще':'гірше'} на ${usd(Math.abs(c.vsHoldSum))}.
+    якби просто тримав ті самі ${f(n(p.inUsdc),2)} USDC і ${qf(n(p.inTok))} ${sym} до дня виходу, мав би ${sgn(c.hold)}.
+    Пул дав ${sgn(c.profit)}, тобто ${win?'краще':'гірше'} на ${usd(Math.abs(c.vsHold))}.
     <div class="row">
-      <button class="btn" onclick="pushPool(${i})">${p.pushed?'Перенести ще раз':'Перенести в спот-транзакції'}</button>
-      <span class="faint" style="font-size:12.5px">${p.pushed?'уже перенесено':'створить '+(c.dir==='sell'?'продаж':'купівлю')+' '+qf(c.qtyMoved)+' '+sym}</span>
+${p.pushed?'<span class="faint" style="font-size:12.5px">уже в спот-транзакціях</span>':`<button class="btn" onclick="pushPool(${i})">Перенести в спот-транзакції</button>`}
     </div>
   </div>`}`;
 }
@@ -1041,10 +1189,11 @@ function poolClosed(p,c,i){
 /* ---------- Places ---------- */
 function vPlaces(){
   const locVal={};
-  for(const sym in (S.placement||{})){
+  const PL=allPlaces();
+  for(const sym in PL){
     const px=S.prices[sym]; if(px===undefined) continue;
-    for(const L in S.placement[sym]){
-      const q=n(S.placement[sym][L]); if(q>0) locVal[L]=(locVal[L]||0)+q*px;
+    for(const L in PL[sym]){
+      const q=n(PL[sym][L]); if(q>0) locVal[L]=(locVal[L]||0)+q*px;
     }
   }
   const ent=Object.entries(locVal).sort((a,b)=>b[1]-a[1]);
@@ -1052,7 +1201,7 @@ function vPlaces(){
   return `
   <div class="panel">
     <div class="panel-hd"><h2>Місця зберігання</h2>
-      <span class="note">суми беруться з розкладки на сторінках активів</span></div>
+      <span class="note">нові угоди додаються самі</span></div>
     <div class="alist">${ent.map(([L,v])=>`
       <div class="arow" style="grid-template-columns:minmax(0,1fr) auto">
         <div class="a-main"><div class="a-l1"><span class="a-sym">${esc(L)}</span></div>
@@ -1117,6 +1266,7 @@ function vData(){
       </p>
     </div>
   </div>
+  ${backupPanel()}
 
   <div class="panel">
     <div class="panel-hd"><h2>Скільки грошей заведено</h2>
@@ -1185,6 +1335,49 @@ function addOpening(){
   S.tx.push({id:uid(),date:d1,ts:Date.parse(d1),type:'buy',sym,qty,price:px,loc:val('oLoc'),note:'початковий залишок',ext:true});
   save(); render(); toast(sym+' додано');
 }
+// Рядок: дата | купівля/продаж/реварди | монета | кількість | ціна | чим оплачено | місце
+function clParse(text){
+  const T={'купівля':'buy','покупка':'buy',buy:'buy','продаж':'sell',sell:'sell','реварди':'reward','ревард':'reward',reward:'reward'};
+  const num=v=>/^\d+([.,]\d+)?$/.test(v)?+v.replace(',','.'):NaN;
+  const ok=[], bad=[], used=new Set();
+  for(const raw of text.split('\n')){
+    const line=raw.trim(); if(!line||line.startsWith('```')) continue;
+    const c=line.split('|').map(x=>x.trim());
+    const [date,ty,sy,q,p,pay,loc]=c, type=T[(ty||'').toLowerCase()], sym=(sy||'').toUpperCase();
+    const qty=num(q||''), price=type==='reward'?0:num(p||''), PAY=(pay||'').toUpperCase();
+    const L=S.locations.find(x=>x.toLowerCase()===(loc||'').toLowerCase());
+    const err=c.length!==7?'має бути 7 полів':!/^\d{4}-\d\d-\d\d$/.test(date)||isNaN(Date.parse(date))?'дата':!type?'тип угоди'
+      :!/^[A-Z0-9]{1,12}$/.test(sym)?'монета':!(qty>0)?'кількість':type!=='reward'&&!(price>0)?'ціна'
+      :type!=='reward'&&!['USDT','USDC','FIAT'].includes(PAY)?'чим оплачено':!L?'місця «'+(loc||'')+'» немає в трекері':'';
+    if(err){ bad.push({line,err}); continue; }
+    const near=(a,b)=>Math.abs(a-b)<=Math.abs(b)*0.002;
+    const twin=S.tx.find(t=>!used.has(t.id)&&t.sym===sym&&t.type===type&&t.date===date&&near(n(t.qty),qty)&&near(n(t.price),price));
+    if(twin) used.add(twin.id);
+    ok.push({date,type,sym,qty,price,pay:PAY,loc:L,dup:!!twin});
+  }
+  return {ok,bad};
+}
+function clPreview(){
+  const box=document.getElementById('clOut'), {ok,bad}=clParse(val('clText')), fresh=ok.filter(x=>!x.dup);
+  const tl={buy:'Купівля',sell:'Продаж',reward:'Реварди'};
+  box.innerHTML=ok.map(x=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--rule-soft);font-size:13.5px;${x.dup?'opacity:.5':''}">
+      <span>${tl[x.type]} <b>${qf(x.qty)} ${esc(x.sym)}</b><br><span class="faint" style="font-size:12.5px">${x.date} · ${esc(x.loc)}${x.dup?' · вже є, пропущу':''}</span></span>
+      <span class="num" style="text-align:right">${x.price?usd(x.qty*x.price):'—'}<br><span class="faint" style="font-size:12.5px">${x.price?'по '+usd(x.price,x.price<1?4:2):''}</span></span></div>`).join('')
+    + bad.map(x=>`<div class="neg" style="font-size:13px;padding:9px 0">Не розібрав (${esc(x.err)}): ${esc(x.line)}</div>`).join('')
+    + (fresh.length?`<button class="btn gold" onclick="clAdd()" style="width:100%;margin-top:12px">Додати угод: ${fresh.length}</button>`:'');
+}
+function clAdd(){
+  const fresh=clParse(val('clText')).ok.filter(x=>!x.dup); if(!fresh.length) return;
+  fresh.forEach((x,i)=>{
+    const base=Date.parse(x.date)+10+i*2;
+    S.tx.push({id:uid(),date:x.date,ts:base,type:x.type,sym:x.sym,qty:x.qty,price:x.price,loc:x.loc,note:'',ext:x.pay==='FIAT'&&x.type!=='reward'});
+    if((x.pay==='USDC'||x.pay==='USDT')&&x.type!=='reward')
+      S.tx.push({id:uid(),date:x.date,ts:base+1,type:x.type==='sell'?'buy':'sell',sym:x.pay,qty:+(x.qty*x.price).toFixed(8),price:1,loc:x.loc,
+        note:(x.type==='sell'?'отримано за продаж ':'витрачено на купівлю ')+x.sym,ext:false});
+  });
+  save(); render(); toast('Додано угод: '+fresh.length);
+  if(fresh.some(x=>S.prices[x.sym]===undefined)) fetchPrices();
+}
 function addTx(){
   const sym=val('tSym').trim().toUpperCase(), qty=n(val('tQty'));
   if(!sym||!qty){ toast('Потрібні актив і кількість'); return; }
@@ -1231,21 +1424,16 @@ function closePool(i){
 function delPool(i){ if(!confirm('Видалити пул?'))return; S.pools.splice(i,1); save(); render(); }
 
 function pushPool(i){
-  const p=S.pools[i], c=poolCalc(p), sym=(p.sym||'').toUpperCase();
-  if(p.pushed && !confirm('Цей пул уже переносили в транзакції. Додати ще раз?')) return;
-  const d=p.outDate||today();
-  const made=[];
-  if(c.qtyMoved>0){
-    S.tx.push({id:uid(),date:d,ts:Date.parse(d),type:c.dir==='sell'?'sell':'buy',sym,qty:+c.qtyMoved.toFixed(8),
-               price:+c.eff.toFixed(6),loc:p.loc||'DeFi',note:'пул '+(p.pair||'USDC/'+sym),ext:false});
-    made.push((c.dir==='sell'?'продаж ':'купівля ')+qf(c.qtyMoved)+' '+sym);
-  }
-  if(n(p.rTokQty)>0){
-    const rp = n(p.rTok)>0 ? n(p.rTok)/n(p.rTokQty) : 0;
-    S.tx.push({id:uid(),date:d,ts:Date.parse(d)+1,type:'reward',sym,qty:n(p.rTokQty),price:+rp.toFixed(6),
-               loc:p.loc||'DeFi',note:'реварди пулу',ext:false});
-    made.push('реварди '+qf(n(p.rTokQty))+' '+sym);
-  }
+  const p=S.pools[i], x=poolDelta(p);
+  if(!x){ toast('Пул уже перенесено'); return; }
+  const d=p.outDate||today(), made=[], base=Date.parse(d), note='пул '+(p.pair||'USDC/'+x.sym);
+  const put=(k,type,sym,qty,price)=>{ if(qty<1e-9) return;
+    S.tx.push({id:uid(),date:d,ts:base+k,type,sym,qty:+qty.toFixed(8),price:+price.toFixed(6),loc:x.loc,note,ext:false});
+    made.push(({buy:'купівля ',sell:'продаж ',reward:'реварди '})[type]+qf(qty)+' '+sym); };
+  const {sym,dU,dT}=x;
+  if(dU<0&&dT>0){ put(0,'buy',sym,dT,-dU/dT); put(1,'sell','USDC',-dU,1); }
+  else if(dU>0&&dT<0){ put(0,'sell',sym,-dT,dU/-dT); put(1,'buy','USDC',dU,1); }
+  else for(const [k,a,q] of [[0,sym,dT],[1,'USDC',dU]]) put(k,q>0?'reward':'sell',a,Math.abs(q),q>0?0:(S.prices[a]||0));
   p.pushed=true; save(); render();
   toast('Додано: '+made.join(', '));
 }
@@ -1285,9 +1473,12 @@ function addTxFor(sym){
 }
 function setPlace(sym,loc,v){
   S.placement=S.placement||{};
-  S.placement[sym]=S.placement[sym]||{};
+  S.placement[sym]=placeOf(sym);                       // фіксуємо поточний стан і правимо одне місце
+  S.tx.forEach(t=>{ if((t.sym||'').toUpperCase()===sym) t.pl=1; });
   const q=n(v);
-  if(!q) delete S.placement[sym][loc]; else S.placement[sym][loc]=q;
+  S.placement[sym][loc]=q;
+  const pd=poolPlace(sym); for(const L in pd) S.placement[sym][L]=+(n(S.placement[sym][L])-pd[L]).toFixed(8);   // склад пулу додається окремо
+  for(const L in S.placement[sym]) if(!S.placement[sym][L]) delete S.placement[sym][L];
   save(); render();
 }
 function editTx(id,field,v){
@@ -1349,7 +1540,7 @@ function exportJson(){
 function importJson(e){
   const file=e.target.files[0]; if(!file)return;
   const r=new FileReader();
-  r.onload=()=>{ try{ S=Object.assign(S,JSON.parse(r.result)); save(); render(); toast('Дані завантажено'); }
+  r.onload=()=>{ try{ const d=JSON.parse(r.result); if(!d.migUni) S.migUni=0; if(!d.plVer) S.plVer=0; if(!d.snapVer) S.snapVer=0; S=Object.assign(S,d); migrate(); save(); render(); toast('Дані завантажено'); }
                  catch(err){ toast('Файл не читається'); } };
   r.readAsText(file); e.target.value='';
 }
@@ -1407,6 +1598,7 @@ function importCsv(e){
           sym, qty:n(r[iAmt]), price, loc, note,
           ext:(r[iPair]||'').trim().toUpperCase()==='USD'});
       }
+      tx.forEach(t=>t.pl=1);
       if(document.getElementById('csvReplace').checked) S.tx=tx; else S.tx=S.tx.concat(tx);
       S.locations=[...locs];
       save(); render();
@@ -1432,23 +1624,7 @@ function toast(m){
    ============================================================ */
 if(!load()){
   S.locations=['Біржа','Гаманець','DeFi'];
-  S.pools=[
-    {sym:'HYPE',pair:'USDC / HYPE',inPx:26.77,inDate:'2025-12-17',inUsdc:200,inTok:9.86,
-     outPx:94.99,outDate:'2026-09-22',outUsdc:596.21,outTok:0,
-     rUsdc:35.11,rTok:92.43,rUni:0,rTokQty:0.973,range:'15.00 – 59.99',closed:true,loc:'DeFi'},
-    {sym:'ETH',pair:'USDC / ETH',inPx:1967,inDate:'2026-02-16',inUsdc:329,inTok:0.4976,
-     outPx:1879,outDate:'2026-07-16',outUsdc:270,outTok:0.528,
-     rUsdc:45.87,rTok:45.096,rUni:0,rTokQty:'',range:'',closed:true,loc:'DeFi'},
-    {sym:'ETH',pair:'USDC / ETH',inPx:2734,inDate:'2026-01-30',inUsdc:394,inTok:0.329,
-     outPx:1991,outDate:'2026-02-16',outUsdc:0,outTok:0.49,
-     rUsdc:8.4,rTok:8.11,rUni:0,rTokQty:'',range:'',closed:true,loc:'DeFi'},
-    {sym:'HYPE',pair:'USDC / HYPE',inPx:46.5,inDate:'2025-09-05',inUsdc:147,inTok:5,
-     outPx:29.23,outDate:'2025-12-12',outUsdc:0,outTok:9.36,
-     rUsdc:17.16,rTok:12.54,rUni:15.63,rTokQty:0.51,range:'',closed:true,loc:'DeFi'},
-    {sym:'ETH',pair:'USDC / ETH',inPx:4190,inDate:'2025-10-27',inUsdc:877,inTok:0.0118,
-     outPx:2729,outDate:'2026-01-30',outUsdc:133,outTok:0.231,
-     rUsdc:40.18,rTok:35.37,rUni:2.85,rTokQty:'',range:'',closed:true,loc:'DeFi'}
-  ];
+  S.pools=[];
   save();
 }
 const MKT_SEED={"ETH":{"rank":2,"mcap":274220966472,"vol":24016746208,"circ":1.0,"ath":4946.05,"ch30":-16.2179,"ch1y":-42.2574},"HYPE":{"rank":10,"mcap":22277119570,"vol":3706694720,"circ":0.23940681437414146,"ath":97.96,"ch30":7.8371,"ch1y":95.3975},"ATOM":{"rank":81,"mcap":828814955,"vol":52243236,"circ":1.0,"ath":43.84,"ch30":-11.2949,"ch1y":-50.1097},"DOT":{"rank":57,"mcap":1618916263,"vol":138624871,"circ":0.8141541701543599,"ath":54.98,"ch30":-21.3261,"ch1y":-68.441},"OP":{"rank":155,"mcap":235262766,"vol":100357219,"circ":0.5333617080468684,"ath":4.84,"ch30":-21.4184,"ch1y":-76.1903},"APT":{"rank":98,"mcap":550168279,"vol":81493461,"circ":0.4208114732783178,"ath":19.92,"ch30":-22.3164,"ch1y":-81.3256},"ZK":{"rank":250,"mcap":113079125,"vol":13761781,"circ":0.5247787258095238,"ath":0.320983,"ch30":-16.2422,"ch1y":-67.1939},"STRK":{"rank":128,"mcap":339895141,"vol":84215058,"circ":0.7458565323375931,"ath":4.41,"ch30":2.9589,"ch1y":-61.8733},"NEAR":{"rank":21,"mcap":5631790458,"vol":1135303665,"circ":0.9999999778679601,"ath":20.44,"ch30":-15.3548,"ch1y":88.6001},"ARB":{"rank":71,"mcap":1125856119,"vol":261360744,"circ":0.6892115031,"ath":2.39,"ch30":-18.6871,"ch1y":-47.0968},"ZRO":{"rank":89,"mcap":671664970,"vol":194978288,"circ":0.3999761277281288,"ath":7.47,"ch30":-10.1008,"ch1y":2.9671},"SUI":{"rank":30,"mcap":3678353587,"vol":667990060,"circ":0.4118270447640389,"ath":5.35,"ch30":-22.9526,"ch1y":-63.5313},"ADA":{"rank":18,"mcap":7283012406,"vol":477068500,"circ":0.8349221616176417,"ath":3.09,"ch30":-20.8783,"ch1y":-69.3555},"XCH":{"rank":774,"mcap":23011666,"vol":608436,"circ":0.539363059059287,"ath":1645.12,"ch30":-24.9563,"ch1y":-82.4445},"EIGEN":{"rank":187,"mcap":175910114,"vol":47064371,"circ":0.546686414090361,"ath":5.65,"ch30":-31.1469,"ch1y":-83.8506},"LTC":{"rank":25,"mcap":4359008304,"vol":350615925,"circ":0.9258474537461562,"ath":410.26,"ch30":-16.3377,"ch1y":-41.909},"DYDX":{"rank":294,"mcap":88418657,"vol":6976179,"circ":0.8460942164335754,"ath":4.52,"ch30":-25.3863,"ch1y":-68.9411},"DOGE":{"rank":12,"mcap":11924698103,"vol":984632950,"circ":0.9998428474938997,"ath":0.731578,"ch30":-18.5821,"ch1y":-59.55},"CAKE":{"rank":90,"mcap":653650450,"vol":70983911,"circ":0.8651523801802565,"ath":43.96,"ch30":-27.7935,"ch1y":-26.2447},"MINA":{"rank":321,"mcap":76685364,"vol":9137006,"circ":1.0,"ath":9.09,"ch30":-58.9522,"ch1y":-40.3508},"KSM":{"rank":360,"mcap":66832923,"vol":1838019,"circ":1.0,"ath":621.71,"ch30":-30.8557,"ch1y":-64.3399},"DASH":{"rank":93,"mcap":619512109,"vol":90759783,"circ":0.6807892394503039,"ath":1493.59,"ch30":-20.8543,"ch1y":6.7961},"XRP":{"rank":5,"mcap":80027689796,"vol":3505879263,"circ":0.63351197653,"ath":3.65,"ch30":-15.9378,"ch1y":-50.0347},"NOT":{"rank":590,"mcap":35041107,"vol":4996397,"circ":0.9704500204837764,"ath":0.02836145,"ch30":-28.8201,"ch1y":-54.8006},"1INCH":{"rank":253,"mcap":111718828,"vol":27941506,"circ":0.9370493104850022,"ath":8.65,"ch30":-22.231,"ch1y":-53.2203},"UMA":{"rank":659,"mcap":30013316,"vol":3873303,"circ":0.7035079175042631,"ath":41.56,"ch30":-21.5679,"ch1y":-70.4093},"SOL":{"rank":7,"mcap":57773244909,"vol":5746249395,"circ":0.9267152730909941,"ath":293.31,"ch30":-17.633,"ch1y":-49.1071},"BTC":{"rank":1,"mcap":1576224100954,"vol":52370204467,"circ":0.9573983333333334,"ath":126080,"ch30":-5.7503,"ch1y":-27.8057},"LINK":{"rank":17,"mcap":8504371335,"vol":808771716,"circ":0.766849970424884,"ath":52.7,"ch30":-23.0053,"ch1y":-37.6077},"ONDO":{"rank":50,"mcap":1915473717,"vol":251187726,"circ":0.4869330647,"ath":2.14,"ch30":-22.1791,"ch1y":-45.2947},"BNB":{"rank":4,"mcap":93910507323,"vol":3519770762,"circ":0.6575571345000001,"ath":1369.99,"ch30":-6.0902,"ch1y":-35.0596}};
@@ -2043,7 +2219,7 @@ var syncBusy=false, syncTimer=null;   // var — бо save() може викли
 // один таймер на хвилю змін: спрацьовує через 8 с після першої зміни і бере найсвіжіші дані
 function scheduleBotSync(){
   if(syncTimer) return;
-  syncTimer=setTimeout(()=>{ syncTimer=null; pushBot(false); },8000);
+  syncTimer=setTimeout(async()=>{ syncTimer=null; await pushBot(false); await pushBackup(false); },8000);
 }
 async function pushBot(force){
   const c=syncGet(); if(!c.on||!c.token||!c.repo||!c.pass) return;
@@ -2076,11 +2252,102 @@ async function pushBot(force){
   syncBusy=false;
   if(S.tab==='advisor' && !(document.activeElement&&document.activeElement.tagName==='INPUT')) render();
 }
+/* ---- зашифрована копія всіх даних на GitHub ---- */
+// ціни, іконки й технічні дані підтягуються самі — у копію вони не йдуть
+const BK_SKIP=new Set(['tab','sort','advOpen','showAddTx','prices','pxAt','pxLog','missing','icons','chg','mkt','tech','techProg','techAt','cgKey','tgExported','tasks','log']);
+const BK_PATH='/contents/alerts/backup.enc';
+function backupData(){ const o={}; for(const x in S) if(!BK_SKIP.has(x)) o[x]=S[x]; return o; }
+function u8b64(t){ return Uint8Array.from(atob(t.replace(/\s/g,'')),x=>x.charCodeAt(0)); }
+async function decryptCfg(txt,pass){
+  const j=JSON.parse(txt), enc=new TextEncoder();
+  const base=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveKey']);
+  const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:u8b64(j.salt),iterations:j.iter,hash:'SHA-256'},
+    base,{name:'AES-GCM',length:256},false,['decrypt']);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:u8b64(j.iv)},key,u8b64(j.ct))));
+}
+var bkBusy=false;
+async function pushBackup(force){
+  const c=syncGet(); if(!c.on||!c.token||!c.repo||!c.pass||bkBusy) return;
+  if(!S.tx.length && !S.pools.length) return;             // порожній трекер не затирає копію
+  bkBusy=true;
+  try{
+    const data=backupData(), h=await sha256hex(JSON.stringify(data));
+    if(!force && h===c.bkHash){ bkBusy=false; return; }
+    const api='https://api.github.com/repos/'+c.repo+BK_PATH;
+    const hdr={Authorization:'Bearer '+c.token,Accept:'application/vnd.github+json'};
+    const g=await fetch(api,{headers:hdr,cache:'no-store'});
+    let sha;
+    if(g.status===200) sha=(await g.json()).sha;
+    else if(g.status===401) throw new Error('ключ доступу недійсний або прострочений');
+    else if(g.status!==404) throw new Error('GitHub відповів '+g.status);
+    // у цьому браузері копій ще не було, а на GitHub вона вже є — сам не перезаписую
+    if(sha && !c.bkHash && !force){ const w=syncGet(); w.bkFound=1; syncPut(w); bkBusy=false; if(S.tab==='data') render(); return; }
+    const body={message:'Копія даних трекера',content:btoa(await encryptCfg(data,c.pass))};
+    if(sha) body.sha=sha;
+    const r=await fetch(api,{method:'PUT',headers:hdr,body:JSON.stringify(body)});
+    if(!r.ok) throw new Error(r.status===403?'ключу бракує дозволу Contents: Read and write':'GitHub відповів '+r.status);
+    const c2=syncGet(); c2.bkHash=h; c2.bkAt=Date.now(); c2.bkErr=''; c2.bkFound=0; syncPut(c2);
+    if(force) toast('Копію збережено на GitHub');
+  }catch(e){
+    const c2=syncGet(); c2.bkErr=String(e.message||e); syncPut(c2);
+    if(force) toast('Не вдалося: '+c2.bkErr);
+  }
+  bkBusy=false;
+  if(S.tab==='data' && !(document.activeElement&&document.activeElement.tagName==='INPUT')) render();
+}
+function forceBackup(){
+  if(syncGet().bkFound && !confirm('На GitHub уже є копія з іншого браузера. Замінити її даними з цього?')) return;
+  pushBackup(true);
+}
+async function restoreBackup(){
+  const c=syncGet();
+  const repo=(val('bkRepo')||c.repo||'').trim(), pass=(val('bkKey')||c.pass||'').trim();
+  if(!repo||!pass){ toast('Встав ключ шифрування'); return; }
+  let d;
+  try{
+    const hdr={Accept:'application/vnd.github+json'}; if(c.token) hdr.Authorization='Bearer '+c.token;
+    const g=await fetch('https://api.github.com/repos/'+repo+BK_PATH,{headers:hdr,cache:'no-store'});
+    if(g.status===404){ toast('Копії на GitHub ще немає'); return; }
+    if(!g.ok){ toast('GitHub відповів '+g.status); return; }
+    const txt=atob((await g.json()).content.replace(/\s/g,''));
+    try{ d=await decryptCfg(txt,pass); }catch(e){ toast('Ключ шифрування не підходить'); return; }
+  }catch(e){ toast('Немає зв\'язку з GitHub'); return; }
+  if(!confirm('Замінити дані в цьому браузері копією з GitHub?\n\nУ копії: '+(d.tx||[]).length+' транзакцій, '+(d.pools||[]).length+' пулів')) return;
+  if(!d.migUni) S.migUni=0; if(!d.plVer) S.plVer=0; if(!d.snapVer) S.snapVer=0;
+  S=Object.assign(S,d); migrate();
+  const c2=syncGet(); c2.repo=repo; c2.pass=pass; c2.bkFound=0; c2.bkErr='';
+  c2.bkHash=await sha256hex(JSON.stringify(backupData())); syncPut(c2);
+  save(); render(); toast('Дані відновлено'); fetchPrices();
+}
+function backupPanel(){
+  const c=syncGet();
+  const when=c.bkAt?new Date(c.bkAt).toLocaleString('uk-UA',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+  const status=!c.on?'<span class="faint">вимкнено — увімкни автооновлення бота в «Пораднику», копія піде разом із ним</span>'
+    : c.bkErr?`<span class="neg">помилка: ${esc(c.bkErr)}</span>`
+    : c.bkFound?'<span class="neg">на GitHub уже є копія з іншого браузера — віднови її або збережи свою</span>'
+    : when?`<span class="pos">✓ збережено ${when}</span>`:'<span class="faint">перша копія піде за кілька секунд</span>';
+  const inp='width:100%;box-sizing:border-box;background:var(--ink-base);border:1px solid var(--rule);color:var(--text);border-radius:6px;padding:7px 9px;font-family:var(--mono);font-size:13px';
+  return `
+  <div class="panel">
+    <div class="panel-hd"><h2>Автокопія на GitHub</h2><span class="note">зашифрована</span></div>
+    <div class="panel-bd">
+      <div style="font-size:13.5px;margin-bottom:12px">${status}</div>
+      ${c.pass?'':`<div class="f" style="margin-bottom:9px"><label>Репозиторій</label><input id="bkRepo" value="${esc(c.repo||'Memphis11111/Crypto')}" style="${inp}"></div>
+        <div class="f" style="margin-bottom:9px"><label>Ключ шифрування</label><input id="bkKey" type="password" style="${inp}"></div>`}
+      <div class="bar" style="margin:0">
+        ${c.on?'<button class="btn gold" onclick="forceBackup()">Зберегти зараз</button>':''}
+        ${c.pass?'<button class="btn" onclick="copyKey()">Скопіювати ключ</button>':''}
+        <button class="btn" onclick="restoreBackup()">Відновити з копії</button>
+      </div>
+      <p class="faint" style="font-size:12.5px;margin:10px 0 0">Збережи ключ шифрування в нотатках: без нього копію не відкрити на новому телефоні чи після очищення браузера.</p>
+    </div>
+  </div>`;
+}
 function newKey(){ return b64u8(crypto.getRandomValues(new Uint8Array(24))).replace(/[+/=]/g,''); }
 function copyKey(){
   const c=syncGet(); if(!c.pass){ c.pass=newKey(); syncPut(c); render(); }
   const k=syncGet().pass;
-  if(navigator.clipboard) navigator.clipboard.writeText(k).then(()=>toast('Ключ скопійовано — встав у секрет ALERTS_PASSWORD'),()=>toast('Виділи ключ у полі й скопіюй вручну'));
+  if(navigator.clipboard) navigator.clipboard.writeText(k).then(()=>toast('Ключ скопійовано'),()=>toast('Виділи ключ у полі й скопіюй вручну'));
   else toast('Виділи ключ у полі й скопіюй вручну');
 }
 function syncSetup(){
@@ -2088,7 +2355,7 @@ function syncSetup(){
   c.repo=val('syRepo').trim(); const t=val('syTok').trim(); if(t) c.token=t;
   if(!c.repo||!c.token){ toast('Вкажи репозиторій і ключ доступу'); return; }
   if(!c.pass){ toast('Спершу створи ключ шифрування і встав його в секрет'); return; }
-  c.on=true; c.lastHash=''; c.err=''; syncPut(c); render(); pushBot(true);
+  c.on=true; c.lastHash=''; c.err=''; syncPut(c); render(); pushBot(true).then(()=>pushBackup(false));
 }
 function syncOff(){ const c=syncGet(); c.on=false; delete c.token; syncPut(c); render(); toast('Автооновлення вимкнено'); }
 
